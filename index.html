@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e1116">
+<title>Noise</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+  :root { --bg:#0e1116; --fg:#e6e8eb; --dim:#7d8590; --acc:#7aa2f7; --card:#171b22; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font-family:system-ui,-apple-system,Roboto,sans-serif; user-select:none; }
+  main { min-height:100%; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:36px; padding:24px 16px calc(24px + env(safe-area-inset-bottom)); }
+  #play { width:200px; height:200px; border-radius:50%; border:none; background:var(--card);
+    color:var(--fg); display:grid; place-items:center; cursor:pointer;
+    box-shadow:0 0 0 2px #262c36 inset; transition:box-shadow .3s, transform .1s; }
+  #play:active { transform:scale(.97); }
+  #play.on { box-shadow:0 0 0 3px var(--acc) inset, 0 0 60px -10px var(--acc); }
+  #play svg { width:72px; height:72px; fill:currentColor; }
+  .seg { display:flex; background:var(--card); border-radius:14px; padding:4px; gap:4px; }
+  .seg button { border:none; background:transparent; color:var(--dim); font:inherit; font-size:16px;
+    padding:12px 18px; border-radius:10px; cursor:pointer; }
+  .seg button.sel { background:#262c36; color:var(--fg); }
+  .row { width:100%; max-width:340px; display:flex; flex-direction:column; gap:10px; }
+  .lbl { font-size:13px; color:var(--dim); display:flex; justify-content:space-between; }
+  input[type=range] { width:100%; accent-color:var(--acc); height:32px; }
+  #status { font-size:13px; color:var(--dim); min-height:1em; }
+</style>
+</head>
+<body>
+<main>
+  <button id="play" aria-label="Play">
+    <svg id="ico" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+  </button>
+  <div class="seg" id="types">
+    <button data-t="white">White</button>
+    <button data-t="pink">Pink</button>
+    <button data-t="brown">Brown</button>
+  </div>
+  <div class="row">
+    <div class="lbl"><span>Volume</span><span id="volv"></span></div>
+    <input id="vol" type="range" min="0" max="100" step="1">
+  </div>
+  <div class="row">
+    <div class="lbl"><span>Sleep timer</span></div>
+    <div class="seg" id="timer" style="justify-content:space-between">
+      <button data-m="0">Off</button><button data-m="15">15m</button><button data-m="30">30m</button>
+      <button data-m="60">1h</button><button data-m="120">2h</button>
+    </div>
+  </div>
+  <div id="status"></div>
+</main>
+<script>
+const SR = 44100, SECONDS = 40, FADE = SR * 2;
+const PLAY = '<path d="M8 5v14l11-7z"/>', PAUSE = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
+const $ = s => document.querySelector(s);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+
+let type = store.get('type', 'brown'), vol = store.get('vol', 60), timerMin = 0, timerEnd = 0, timerId = null;
+const urls = {};
+const audio = new Audio();
+audio.loop = true;
+
+// Generate N+FADE samples, then crossfade the tail into the head so the loop point is seamless.
+function makeNoise(kind) {
+  const total = SR * SECONDS + FADE, raw = new Float32Array(total);
+  let b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,last=0;
+  for (let i = 0; i < total; i++) {
+    const w = Math.random() * 2 - 1;
+    if (kind === 'white') raw[i] = w;
+    else if (kind === 'pink') { // Paul Kellet's filter
+      b0=.99886*b0+w*.0555179; b1=.99332*b1+w*.0750759; b2=.96900*b2+w*.1538520;
+      b3=.86650*b3+w*.3104856; b4=.55000*b4-w*.5329522; b5=-.7616*b5-w*.0168980;
+      raw[i]=b0+b1+b2+b3+b4+b5+b6+w*.5362; b6=w*.115926;
+    } else { last = (last + .02 * w) / 1.02; raw[i] = last; } // leaky integrator
+  }
+  const n = SR * SECONDS, out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = raw[i];
+  for (let i = 0; i < FADE; i++) { // equal-power crossfade
+    const t = i / FADE;
+    out[i] = raw[i] * Math.sin(t * Math.PI / 2) + raw[n + i] * Math.cos(t * Math.PI / 2);
+  }
+  let mean = 0; for (const x of out) mean += x; mean /= n;
+  let rms = 0; for (let i = 0; i < n; i++) { out[i] -= mean; rms += out[i] * out[i]; }
+  rms = Math.sqrt(rms / n);
+  const g = 0.22 / rms; // same loudness across types, ~-13 dBFS RMS
+  for (let i = 0; i < n; i++) out[i] = Math.max(-1, Math.min(1, out[i] * g));
+  return out;
+}
+
+function toWavUrl(s) {
+  const buf = new ArrayBuffer(44 + s.length * 2), v = new DataView(buf);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0,'RIFF'); v.setUint32(4, 36 + s.length*2, true); str(8,'WAVE'); str(12,'fmt ');
+  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,SR,true); v.setUint32(28,SR*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  str(36,'data'); v.setUint32(40, s.length*2, true);
+  for (let i = 0, o = 44; i < s.length; i++, o += 2) v.setInt16(o, s[i] * 32767, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+
+const urlFor = k => urls[k] || (urls[k] = toWavUrl(makeNoise(k)));
+const playing = () => !audio.paused;
+
+function render() {
+  $('#play').classList.toggle('on', playing());
+  $('#ico').innerHTML = playing() ? PAUSE : PLAY;
+  $('#play').setAttribute('aria-label', playing() ? 'Pause' : 'Play');
+  document.querySelectorAll('#types button').forEach(b => b.classList.toggle('sel', b.dataset.t === type));
+  document.querySelectorAll('#timer button').forEach(b => b.classList.toggle('sel', +b.dataset.m === timerMin));
+  $('#vol').value = vol; $('#volv').textContent = vol + '%';
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = playing() ? 'playing' : 'paused';
+}
+
+function setMeta() {
+  if (!('mediaSession' in navigator)) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: type[0].toUpperCase() + type.slice(1) + ' noise', artist: 'Noise',
+    artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }]
+  });
+}
+
+const applyVol = (f = 1) => { audio.volume = Math.pow(vol / 100, 2) * f; }; // perceptual curve
+
+async function play() {
+  if (!audio.src || audio.dataset.t !== type) { audio.src = urlFor(type); audio.dataset.t = type; }
+  applyVol(); setMeta();
+  try { await audio.play(); } catch (e) { $('#status').textContent = 'Playback blocked: ' + e.message; }
+  if (timerMin && !timerEnd) startTimer();
+}
+function pause() { audio.pause(); clearTimer(); }
+
+function clearTimer() { clearInterval(timerId); timerId = null; timerEnd = 0; $('#status').textContent = ''; }
+function startTimer() {
+  clearTimer();
+  if (!timerMin || !playing()) return;
+  timerEnd = Date.now() + timerMin * 60000;
+  timerId = setInterval(tick, 1000); tick();
+}
+function tick() {
+  const left = timerEnd - Date.now();
+  if (left <= 0) { pause(); timerMin = 0; applyVol(); render(); return; }
+  applyVol(Math.min(1, left / 30000)); // fade out over the last 30 s
+  const m = Math.floor(left / 60000), s = Math.floor(left / 1000) % 60;
+  $('#status').textContent = `Stops in ${m}:${String(s).padStart(2, '0')}`;
+}
+
+$('#play').onclick = () => playing() ? pause() : play();
+$('#types').onclick = e => {
+  const t = e.target.dataset?.t; if (!t || t === type) return;
+  type = t; store.set('type', t);
+  if (playing()) play(); else render();
+};
+$('#vol').oninput = e => { vol = +e.target.value; store.set('vol', vol); applyVol(timerEnd ? Math.min(1, (timerEnd - Date.now()) / 30000) : 1); render(); };
+$('#timer').onclick = e => {
+  const m = e.target.dataset?.m; if (m === undefined) return;
+  timerMin = +m; if (playing()) startTimer(); else clearTimer(); applyVol(); render();
+};
+audio.onplay = audio.onpause = render;
+
+if ('mediaSession' in navigator) {
+  navigator.mediaSession.setActionHandler('play', play);
+  navigator.mediaSession.setActionHandler('pause', pause);
+  navigator.mediaSession.setActionHandler('stop', pause);
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+render();
+</script>
+</body>
+</html>
