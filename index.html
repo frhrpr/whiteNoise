@@ -54,7 +54,7 @@
   <div id="status"></div>
 </main>
 <script>
-const SR = 44100, SECONDS = 40, FADE = SR * 2;
+const SR = 44100, SECONDS = 60, FADE_S = 3, FADE = SR * FADE_S;
 const PLAY = '<path d="M8 5v14l11-7z"/>', PAUSE = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
 const $ = s => document.querySelector(s);
 const store = {
@@ -63,34 +63,35 @@ const store = {
 };
 
 let type = store.get('type', 'brown'), vol = store.get('vol', 60), timerMin = 0, timerEnd = 0, timerId = null;
+let on = false, lead = 0, watchId = null;
 const urls = {};
-const audio = new Audio();
-audio.loop = true;
 
-// Generate N+FADE samples, then crossfade the tail into the head so the loop point is seamless.
+// Two players take turns. Each clip fades in over its first FADE_S seconds and out over its last FADE_S;
+// the next player starts as the current one begins fading out, so the overlap is an equal-power crossfade.
+// Media elements are never seeked or looped while audible (Chrome on Android drops out when <audio loop> wraps).
+const players = [new Audio(), new Audio()];
+
 function makeNoise(kind) {
-  const total = SR * SECONDS + FADE, raw = new Float32Array(total);
+  const n = SR * SECONDS, out = new Float32Array(n);
   let b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,last=0;
-  for (let i = 0; i < total; i++) {
+  for (let i = 0; i < n; i++) {
     const w = Math.random() * 2 - 1;
-    if (kind === 'white') raw[i] = w;
+    if (kind === 'white') out[i] = w;
     else if (kind === 'pink') { // Paul Kellet's filter
       b0=.99886*b0+w*.0555179; b1=.99332*b1+w*.0750759; b2=.96900*b2+w*.1538520;
       b3=.86650*b3+w*.3104856; b4=.55000*b4-w*.5329522; b5=-.7616*b5-w*.0168980;
-      raw[i]=b0+b1+b2+b3+b4+b5+b6+w*.5362; b6=w*.115926;
-    } else { last = (last + .02 * w) / 1.02; raw[i] = last; } // leaky integrator
-  }
-  const n = SR * SECONDS, out = new Float32Array(n);
-  for (let i = 0; i < n; i++) out[i] = raw[i];
-  for (let i = 0; i < FADE; i++) { // equal-power crossfade
-    const t = i / FADE;
-    out[i] = raw[i] * Math.sin(t * Math.PI / 2) + raw[n + i] * Math.cos(t * Math.PI / 2);
+      out[i]=b0+b1+b2+b3+b4+b5+b6+w*.5362; b6=w*.115926;
+    } else { last = (last + .02 * w) / 1.02; out[i] = last; } // leaky integrator
   }
   let mean = 0; for (const x of out) mean += x; mean /= n;
   let rms = 0; for (let i = 0; i < n; i++) { out[i] -= mean; rms += out[i] * out[i]; }
-  rms = Math.sqrt(rms / n);
-  const g = 0.22 / rms; // same loudness across types, ~-13 dBFS RMS
-  for (let i = 0; i < n; i++) out[i] = Math.max(-1, Math.min(1, out[i] * g));
+  const g = 0.22 / Math.sqrt(rms / n); // same loudness across types, ~-13 dBFS RMS
+  for (let i = 0; i < n; i++) {
+    let e = 1;
+    if (i < FADE) e = Math.sin(i / FADE * Math.PI / 2);
+    else if (i >= n - FADE) e = Math.cos((i - (n - FADE)) / FADE * Math.PI / 2);
+    out[i] = Math.max(-1, Math.min(1, out[i] * g)) * e;
+  }
   return out;
 }
 
@@ -106,16 +107,17 @@ function toWavUrl(s) {
 }
 
 const urlFor = k => urls[k] || (urls[k] = toWavUrl(makeNoise(k)));
-const playing = () => !audio.paused;
+const playing = () => on;
+const fail = e => { $('#status').textContent = 'Playback failed: ' + e.message; };
 
 function render() {
-  $('#play').classList.toggle('on', playing());
-  $('#ico').innerHTML = playing() ? PAUSE : PLAY;
-  $('#play').setAttribute('aria-label', playing() ? 'Pause' : 'Play');
+  $('#play').classList.toggle('on', on);
+  $('#ico').innerHTML = on ? PAUSE : PLAY;
+  $('#play').setAttribute('aria-label', on ? 'Pause' : 'Play');
   document.querySelectorAll('#types button').forEach(b => b.classList.toggle('sel', b.dataset.t === type));
   document.querySelectorAll('#timer button').forEach(b => b.classList.toggle('sel', +b.dataset.m === timerMin));
   $('#vol').value = vol; $('#volv').textContent = vol + '%';
-  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = playing() ? 'playing' : 'paused';
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = on ? 'playing' : 'paused';
 }
 
 function setMeta() {
@@ -126,48 +128,88 @@ function setMeta() {
   });
 }
 
-const applyVol = (f = 1) => { audio.volume = Math.pow(vol / 100, 2) * f; }; // perceptual curve
+const timerFactor = () => timerEnd ? Math.max(0, Math.min(1, (timerEnd - Date.now()) / 30000)) : 1;
+const applyVol = () => { const v = Math.pow(vol / 100, 2) * timerFactor(); players.forEach(p => p.volume = v); };
 
-async function play() {
-  if (!audio.src || audio.dataset.t !== type) { audio.src = urlFor(type); audio.dataset.t = type; }
-  applyVol(); setMeta();
-  try { await audio.play(); } catch (e) { $('#status').textContent = 'Playback blocked: ' + e.message; }
+function load() { // point both players at the current type, rewound
+  const u = urlFor(type);
+  players.forEach(p => { if (p.dataset.t !== type) { p.src = u; p.dataset.t = type; } p.pause(); p.currentTime = 0; });
+}
+
+// Start the other player once the lead reaches its fade-out.
+function check() {
+  if (!on) return;
+  const p = players[lead];
+  if (p.duration && p.currentTime >= p.duration - FADE_S) {
+    lead ^= 1;
+    const q = players[lead];
+    q.currentTime = 0;
+    q.play().catch(fail);
+  }
+}
+
+async function play(skipFadeIn = false) {
+  const fresh = players.every(p => p.dataset.t !== type || p.paused && (p.currentTime === 0 || p.ended));
+  if (fresh) { load(); lead = 0; if (skipFadeIn) players[0].currentTime = FADE_S; }
+  on = true; applyVol(); setMeta(); render();
+  // resume whichever players were mid-clip (both, if paused during a crossfade)
+  const toPlay = fresh ? [players[0]] : players.filter(p => p.currentTime > 0 && !p.ended);
+  try { await Promise.all((toPlay.length ? toPlay : [players[lead]]).map(p => p.play())); }
+  catch (e) { fail(e); stop(); return; }
+  clearInterval(watchId); watchId = setInterval(check, 250);
   if (timerMin && !timerEnd) startTimer();
 }
-function pause() { audio.pause(); clearTimer(); }
+
+function stop() {
+  on = false;
+  players.forEach(p => p.pause());
+  clearInterval(watchId); watchId = null; clearTimer(); applyVol(); render();
+}
+
+players.forEach((p, i) => {
+  p.preload = 'auto';
+  p.ontimeupdate = check;
+  p.onended = () => {
+    p.currentTime = 0;
+    // safety net: if the handover was missed, keep going (with a brief dip instead of silence)
+    if (on && players[i ^ 1].paused) { lead = i ^ 1; players[lead].currentTime = 0; players[lead].play().catch(fail); }
+  };
+  // everything paused while we think we're on, and not because a clip ended = the OS paused us
+  // (call, other app took audio, headphones unplugged). Pause events are async, so check current state.
+  p.onpause = () => { if (on && !p.ended && players.every(x => x.paused)) stop(); };
+});
 
 function clearTimer() { clearInterval(timerId); timerId = null; timerEnd = 0; $('#status').textContent = ''; }
 function startTimer() {
   clearTimer();
-  if (!timerMin || !playing()) return;
+  if (!timerMin || !on) return;
   timerEnd = Date.now() + timerMin * 60000;
   timerId = setInterval(tick, 1000); tick();
 }
 function tick() {
   const left = timerEnd - Date.now();
-  if (left <= 0) { pause(); timerMin = 0; applyVol(); render(); return; }
-  applyVol(Math.min(1, left / 30000)); // fade out over the last 30 s
+  if (left <= 0) { timerMin = 0; stop(); return; }
+  applyVol(); // fades out over the last 30 s
   const m = Math.floor(left / 60000), s = Math.floor(left / 1000) % 60;
   $('#status').textContent = `Stops in ${m}:${String(s).padStart(2, '0')}`;
 }
 
-$('#play').onclick = () => playing() ? pause() : play();
+$('#play').onclick = () => on ? stop() : play();
 $('#types').onclick = e => {
   const t = e.target.dataset?.t; if (!t || t === type) return;
   type = t; store.set('type', t);
-  if (playing()) play(); else render();
+  if (on) { players.forEach(p => p.pause()); play(true); } else render();
 };
-$('#vol').oninput = e => { vol = +e.target.value; store.set('vol', vol); applyVol(timerEnd ? Math.min(1, (timerEnd - Date.now()) / 30000) : 1); render(); };
+$('#vol').oninput = e => { vol = +e.target.value; store.set('vol', vol); applyVol(); render(); };
 $('#timer').onclick = e => {
   const m = e.target.dataset?.m; if (m === undefined) return;
-  timerMin = +m; if (playing()) startTimer(); else clearTimer(); applyVol(); render();
+  timerMin = +m; if (on) startTimer(); else clearTimer(); applyVol(); render();
 };
-audio.onplay = audio.onpause = render;
 
 if ('mediaSession' in navigator) {
-  navigator.mediaSession.setActionHandler('play', play);
-  navigator.mediaSession.setActionHandler('pause', pause);
-  navigator.mediaSession.setActionHandler('stop', pause);
+  navigator.mediaSession.setActionHandler('play', () => play());
+  navigator.mediaSession.setActionHandler('pause', stop);
+  navigator.mediaSession.setActionHandler('stop', stop);
 }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 render();
